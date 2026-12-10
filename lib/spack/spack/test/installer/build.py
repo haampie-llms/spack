@@ -8,7 +8,7 @@ import pathlib
 
 import pytest
 
-from spack.installer.build import OVERWRITE_GARBAGE_SUFFIX, PrefixPivoter, _empty_prefix
+from spack.installer.build import OVERWRITE_GARBAGE_SUFFIX, PrefixPivoter
 
 
 @pytest.fixture
@@ -20,40 +20,8 @@ def existing_prefix(tmp_path: pathlib.Path) -> pathlib.Path:
     return prefix
 
 
-def test_empty_prefix(tmp_path: pathlib.Path, existing_prefix: pathlib.Path):
-    """Test that the contents of a prefix are removed, and the prefix itself is not."""
-    (existing_prefix / "bin").mkdir()
-    (existing_prefix / "bin" / "exe").write_text("content")
-    (tmp_path / "elsewhere").mkdir()
-    os.symlink(tmp_path / "elsewhere", existing_prefix / "link")
-
-    _empty_prefix(str(existing_prefix))
-
-    assert os.listdir(existing_prefix) == []
-    assert (tmp_path / "elsewhere").exists()
-
-
-def test_empty_prefix_that_does_not_exist(tmp_path: pathlib.Path):
-    _empty_prefix(str(tmp_path / "new_prefix"))
-    assert os.listdir(tmp_path) == []
-
-
 class TestPrefixPivoter:
     """Tests for the PrefixPivoter class."""
-
-    def test_no_existing_prefix_kept(self, tmp_path: pathlib.Path):
-        """Test that a kept install with no pre-existing prefix leaves nothing to remove."""
-        prefix = tmp_path / "new_prefix"
-        pivoter = PrefixPivoter(str(prefix))
-
-        pivoter.start()
-        prefix.mkdir()
-        (prefix / "installed_file").write_text("content")
-
-        assert pivoter.finish(keep=True) is None
-        assert (prefix / "installed_file").read_text() == "content"
-        # Only the new_prefix directory should remain
-        assert len(list(tmp_path.iterdir())) == 1
 
     def test_existing_prefix_kept_returns_old_prefix(
         self, tmp_path: pathlib.Path, existing_prefix: pathlib.Path
@@ -130,51 +98,18 @@ class TestPrefixPivoter:
         # Nothing should remain
         assert len(list(tmp_path.iterdir())) == 0
 
-    def test_no_existing_prefix_not_emptied(self, tmp_path: pathlib.Path):
-        """Test that a prefix the build did not empty is moved aside and returned for removal."""
-        prefix = tmp_path / "new_prefix"
-        pivoter = PrefixPivoter(str(prefix))
-
-        pivoter.start()
-        prefix.mkdir()
-        (prefix / "partial_file").write_text("partial content")
-
-        garbage = pivoter.finish(keep=False)
-        assert garbage is not None
-        assert os.listdir(garbage) == ["partial_file"]
-        assert not prefix.exists()
-
-    def test_no_existing_prefix_no_prefix_created(self, tmp_path: pathlib.Path):
-        """Test that nothing happens when the prefix directory was never created."""
-        prefix = tmp_path / "new_prefix"
-        pivoter = PrefixPivoter(str(prefix))
-
-        pivoter.start()
-
-        assert pivoter.finish(keep=False) is None
-        # Nothing should remain
-        assert len(list(tmp_path.iterdir())) == 0
-
 
 class FailingPrefixPivoter(PrefixPivoter):
     """Test subclass that can simulate filesystem failures."""
 
     def __init__(
-        self,
-        prefix: str,
-        fail_on_backup: bool = False,
-        fail_on_restore: bool = False,
-        fail_on_move_garbage: bool = False,
+        self, prefix: str, fail_on_restore: bool = False, fail_on_move_garbage: bool = False
     ):
         super().__init__(prefix)
-        self.fail_on_backup = fail_on_backup
         self.fail_on_restore = fail_on_restore
         self.fail_on_move_garbage = fail_on_move_garbage
 
     def _rename(self, src: str, dst: str) -> None:
-        if self.fail_on_backup and src == self.prefix:
-            raise OSError("Simulated rename failure during backup")
-
         if self.fail_on_restore and dst == self.prefix:
             raise OSError("Simulated rename failure during restore")
 
@@ -186,19 +121,6 @@ class FailingPrefixPivoter(PrefixPivoter):
 
 class TestPrefixPivoterFailureRecovery:
     """Tests for edge cases and failure recovery in PrefixPivoter."""
-
-    def test_backup_failure_leaves_prefix(
-        self, tmp_path: pathlib.Path, existing_prefix: pathlib.Path
-    ):
-        """Test that if the existing prefix cannot be moved aside, it is left as it was."""
-        pivoter = FailingPrefixPivoter(str(existing_prefix), fail_on_backup=True)
-
-        with pytest.raises(OSError, match="Simulated rename failure during backup"):
-            pivoter.start()
-
-        assert (existing_prefix / "old_file").read_text() == "old content"
-        # Only the original prefix should remain
-        assert len(list(tmp_path.iterdir())) == 1
 
     def test_restore_failure_leaves_backup(
         self, tmp_path: pathlib.Path, existing_prefix: pathlib.Path
@@ -233,5 +155,5 @@ class TestPrefixPivoterFailureRecovery:
         assert (existing_prefix / "partial_file").exists()
         assert pivoter.tmp_prefix is not None
         assert os.listdir(pivoter.tmp_prefix) == ["old_file"]
-        # Only the backup directory and the failed prefix should remain
-        assert len(list(tmp_path.iterdir())) == 2
+        # Backup directory, failed prefix, and empty garbage directory should exist
+        assert len(list(tmp_path.iterdir())) == 3

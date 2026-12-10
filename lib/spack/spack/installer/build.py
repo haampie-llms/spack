@@ -348,22 +348,6 @@ def keeps_prefix(exit_code: int, keep_prefix: bool) -> bool:
     )
 
 
-def _empty_prefix(prefix: str) -> None:
-    """Remove what is in the prefix. The directory itself is removed by the parent process."""
-    try:
-        entries = list(os.scandir(prefix))
-    except OSError:
-        return
-    for entry in entries:
-        if entry.is_dir(follow_symlinks=False):
-            shutil.rmtree(entry.path, ignore_errors=True)
-        else:
-            try:
-                os.unlink(entry.path)
-            except OSError:
-                pass
-
-
 class PrefixPivoter:
     """Creates, renames and removes the prefix directory of a build, in the parent process. The
     build only writes inside its prefix, and empties it when it is not kept."""
@@ -376,19 +360,18 @@ class PrefixPivoter:
 
     def start(self) -> None:
         """Move an existing prefix to a temporary location, so that the build starts fresh."""
-        if self._lexists(self.prefix):
+        if os.path.lexists(self.prefix):
             self.tmp_prefix = self._move_aside(OVERWRITE_BACKUP_SUFFIX)
 
     def finish(self, keep: bool) -> Optional[str]:
         """Settle the prefix after the build has exited: keep what it installed, or remove that
         and restore the original prefix. Returns a directory for the caller to remove, if any."""
         if keep:
-            garbage, self.tmp_prefix = self.tmp_prefix, None
-            return garbage
+            return self.tmp_prefix
 
         garbage = None
         try:
-            self._rmdir(self.prefix)
+            os.rmdir(self.prefix)
         except FileNotFoundError:  # build never created the prefix dir
             pass
         except OSError:
@@ -397,30 +380,16 @@ class PrefixPivoter:
 
         if self.tmp_prefix is not None:
             self._rename(self.tmp_prefix, self.prefix)
-            self.tmp_prefix = None
         return garbage
 
     def _move_aside(self, suffix: str) -> str:
         """Rename the prefix to a new directory next to it, and return its path."""
-        path = self._mkdtemp(dir=self.parent, prefix=".", suffix=suffix)
-        try:
-            self._rename(self.prefix, path)
-        except OSError:
-            self._rmdir(path)
-            raise
+        path = tempfile.mkdtemp(dir=self.parent, prefix=".", suffix=suffix)
+        self._rename(self.prefix, path)
         return path
-
-    def _lexists(self, path: str) -> bool:
-        return os.path.lexists(path)
 
     def _rename(self, src: str, dst: str) -> None:
         fs.rename(src, dst)
-
-    def _rmdir(self, path: str) -> None:
-        os.rmdir(path)
-
-    def _mkdtemp(self, dir: str, prefix: str, suffix: str) -> str:
-        return tempfile.mkdtemp(dir=dir, prefix=prefix, suffix=suffix)
 
 
 class BuildRequest(NamedTuple):
@@ -579,7 +548,10 @@ def worker_function(
             except Exception:
                 pass  # don't fail the build just because log compression failed
     elif not keeps_prefix(exit_code, request.keep_prefix):
-        _empty_prefix(spec.prefix)
+        try:
+            fs.remove_directory_contents(spec.prefix)
+        except OSError:
+            pass  # the parent process moves what is left out of the way
 
     send_exit(exit_code, state_stream)
     sys.exit(exit_code)

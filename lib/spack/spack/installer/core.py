@@ -11,7 +11,6 @@ import json
 import math
 import os
 import selectors
-import shutil
 import signal
 import sys
 import tempfile
@@ -347,6 +346,8 @@ class PackageInstaller:
         self.verbose = verbose
         self.running_builds: Dict[str, ChildInfo] = {}
         self.log_paths: Dict[str, str] = {}
+        #: Failed prefixes and overwritten installations, removed after the event loop
+        self.garbage: List[str] = []
         self.ui = ui or TerminalUI(
             total=0,
             verbose=verbose,
@@ -428,8 +429,6 @@ class PackageInstaller:
 
         failures: List[spack.spec.Spec] = []
         finished_builds: List[str] = []
-        # Failed prefixes and overwritten installations, removed after the event loop.
-        garbage: List[str] = []
 
         signal_events = SignalEvents(STOP_SIGNALS)
         stop_signals: List[int] = []
@@ -520,13 +519,7 @@ class PackageInstaller:
                 current_time = time.monotonic()
                 for build_id in finished_builds:
                     self._handle_finished_build(
-                        build_id,
-                        current_time,
-                        jobserver,
-                        selector,
-                        failures,
-                        database_actions,
-                        garbage,
+                        build_id, current_time, jobserver, selector, failures, database_actions
                     )
 
                 for signum in stop_signals:
@@ -631,7 +624,7 @@ class PackageInstaller:
             # The builds have exited: settle their prefixes, then release all held locks
             # best-effort, so that one failure does not prevent the others from being released.
             for child in self.running_builds.values():
-                self._settle_prefix(child, child.exit_code, garbage)
+                self._settle_prefix(child, child.exit_code)
                 child.release_prefix_lock()
 
             for lock in retained_read_locks:
@@ -663,8 +656,8 @@ class PackageInstaller:
                 terminal.teardown_output()
 
             # Last, because it can take long; the signal handlers are restored.
-            for path in garbage:
-                shutil.rmtree(path, ignore_errors=True)
+            for path in self.garbage:
+                fs.remove_linked_tree(path)
 
             # A signal, also one received during cleanup, takes precedence over other exceptions
             if stop_signal == signal.SIGINT:
@@ -708,7 +701,6 @@ class PackageInstaller:
         selector: selectors.BaseSelector,
         failures: List[spack.spec.Spec],
         database_actions: List[DatabaseAction],
-        garbage: List[str],
     ) -> None:
         """Handle a build that has finished. Remove from running_builds; release jobserver token;
         settle the prefix; update UI state; defer database insertion if successful; possibly
@@ -718,7 +710,7 @@ class PackageInstaller:
         jobserver.release()
         self.ui.on_jobs_changed(jobserver.num_jobs, jobserver.target_jobs)
         self._drain_child_output(build, selector)
-        exitcode = self._settle_prefix(build, build.close(selector), garbage)
+        exitcode = self._settle_prefix(build, build.close(selector))
         self.report_data.finish_record(build.spec, exitcode, build.log_path)
 
         if exitcode == ExitCode.SUCCESS:
@@ -757,7 +749,7 @@ class PackageInstaller:
             failures.append(build.spec)
             self.ui.on_state_changed(dag_hash, "failed")
 
-    def _settle_prefix(self, build: ChildInfo, exitcode: int, garbage: List[str]) -> int:
+    def _settle_prefix(self, build: ChildInfo, exitcode: int) -> int:
         """Keep or remove the prefix of a build that has exited, while its prefix lock is still
         held. Returns the exit code, which is ``BUILD_ERROR`` if the prefix cannot be settled."""
         if build.pivoter is None:
@@ -768,7 +760,7 @@ class PackageInstaller:
             _append_to_log(build.log_path, f"Cannot clean up {build.pivoter.prefix}: {e}")
             return ExitCode.BUILD_ERROR
         if path is not None:
-            garbage.append(path)
+            self.garbage.append(path)
         return exitcode
 
     def _try_expand_build_deps(self) -> None:
