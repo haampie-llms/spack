@@ -367,8 +367,8 @@ class PrefixPivoter:
     def finish(self, keep: bool) -> Optional[str]:
         """Called after the build has exited. If keep is False, a cheap attempt to remove the
         prefix is made, and if that fails the prefix is moved to a temporary location for the
-        caller to remove, once the event loop exits. The optional return value is a path to a
-        garbage dir to be removed later."""
+        caller to remove, once the event loop exits. The original prefix is then put back. The
+        optional return value is a path to a garbage dir to be removed later."""
         if keep:
             return self.tmp_prefix
 

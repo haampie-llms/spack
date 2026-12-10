@@ -754,8 +754,9 @@ class PackageInstaller:
 
     def _finish_prefix(self, build: ChildInfo, exitcode: int) -> int:
         """Called after a build has exited to clean up or defer cleanup of garbage directories.
-        That can be the prefix itself on failure, or a temporary dir when the original prefix was
-        moved out of the way. Returns the exit code, which is ``BUILD_ERROR`` if that fails."""
+        That can be the prefix itself on failure, in which case the original prefix is put back,
+        or else the temporary dir the original prefix was moved to. Returns the exit code, which
+        is ``BUILD_ERROR`` if that fails."""
         if build.pivoter is None:
             return exitcode
         try:
