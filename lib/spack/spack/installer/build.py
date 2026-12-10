@@ -341,16 +341,17 @@ def install_from_buildcache(
 
 
 def keeps_prefix(exit_code: int, keep_prefix: bool) -> bool:
-    """Whether a build that exited with ``exit_code`` leaves its prefix in place. A binary cache
-    miss is a scheduling failure and not a build failure, so ``keep_prefix`` does not apply."""
-    return exit_code == ExitCode.SUCCESS or (
-        keep_prefix and exit_code != ExitCode.BUILD_CACHE_MISS
-    )
+    """Whether a build that exited with ``exit_code`` leaves its prefix in place."""
+    if exit_code == ExitCode.SUCCESS:
+        return True
+    # A binary cache miss is not a build failure, so keep_prefix does not apply
+    return keep_prefix and exit_code != ExitCode.BUILD_CACHE_MISS
 
 
 class PrefixPivoter:
-    """Creates, renames and removes the prefix directory of a build, in the parent process. The
-    build only writes inside its prefix, and empties it when it is not kept."""
+    """Removes and moves aside the install prefix of a spec, using operations that are not blocking
+    the event loop. It does not perform recursive removal, which is done either in the build
+    process or as a cleanup after install has finished."""
 
     def __init__(self, prefix: str) -> None:
         self.prefix = prefix
