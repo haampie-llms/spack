@@ -27,6 +27,7 @@ from spack.test.installer.conftest import (
     _make_concrete,
     _record,
 )
+from spack.util.filesystem import getuid
 
 
 class TestPackageInstallerConstructor:
@@ -275,19 +276,178 @@ def test_external_spec_uses_devnull_log(temporary_store, mock_packages):
     assert record is not None and record.installed
 
 
+def _add_installation(store, spec):
+    """Add an installation with a single file to the store, without running a build."""
+    os.makedirs(spec.prefix)
+    open(os.path.join(spec.prefix, "old_file"), "wb").close()
+    store.db.add(spec, explicit=True)
+
+
+def _siblings(spec):
+    """What is next to the prefix of a spec, including the prefix itself."""
+    return os.listdir(os.path.dirname(spec.prefix))
+
+
 def test_overwrite_reinstalls_through_event_loop(temporary_store, mock_packages):
-    """An overwrite install of an already-installed spec launches a build and refreshes the
-    database record."""
+    """An overwrite install of an already-installed spec launches a build, replaces the
+    installation, and refreshes the database record."""
     spec = _make_concrete("trivial-install-test-package")
-    temporary_store.layout.create_install_directory(spec)
-    temporary_store.db.add(spec, explicit=True)
+    _add_installation(temporary_store, spec)
     old_time = _record(temporary_store, spec).installation_time
 
-    launcher = ScriptedLauncher({spec.name: Script()})
+    launcher = ScriptedLauncher({spec.name: Script(prefix_files=("new_file",))})
     _install(launcher, spec, overwrite=[spec.dag_hash()])
 
     assert len(launcher.requests) == 1
     assert _record(temporary_store, spec).installation_time > old_time
+    assert os.listdir(spec.prefix) == ["new_file"]
+    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+
+
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_failed_build_prefix_is_removed(temporary_store, mock_packages):
+    """The prefix of a failed build, which the build has emptied, is removed."""
+    spec = _make_concrete("trivial-install-test-package")
+    launcher = ScriptedLauncher(
+        {spec.name: Script(exitcode=ExitCode.BUILD_ERROR, prefix_files=())}
+    )
+    with pytest.raises(spack.error.InstallError):
+        _install(launcher, spec)
+
+    assert _siblings(spec) == []
+
+
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_failed_overwrite_restores_installation(temporary_store, mock_packages):
+    """A failed overwrite install puts the previous installation back."""
+    spec = _make_concrete("trivial-install-test-package")
+    _add_installation(temporary_store, spec)
+    launcher = ScriptedLauncher(
+        {spec.name: Script(exitcode=ExitCode.BUILD_ERROR, prefix_files=())}
+    )
+    with pytest.raises(spack.error.InstallError):
+        _install(launcher, spec, overwrite=[spec.dag_hash()])
+
+    assert os.listdir(spec.prefix) == ["old_file"]
+    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+
+
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_killed_overwrite_restores_installation(temporary_store, mock_packages):
+    """An overwrite build that exits without emptying its prefix, like a build that was killed,
+    does not lose the previous installation, and what it installed is removed."""
+    spec = _make_concrete("trivial-install-test-package")
+    _add_installation(temporary_store, spec)
+    launcher = ScriptedLauncher({spec.name: Script(exitcode=None, prefix_files=("partial",))})
+    with pytest.raises(spack.error.InstallError):
+        _install(launcher, spec, overwrite=[spec.dag_hash()])
+
+    assert os.listdir(spec.prefix) == ["old_file"]
+    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+
+
+@pytest.mark.disable_clean_stage_check  # interrupted installs keep their log files
+def test_interrupted_overwrite_restores_installation(temporary_store, mock_packages):
+    """An overwrite build that is terminated because the installer stops does not lose the
+    previous installation."""
+    spec = _make_concrete("trivial-install-test-package")
+    _add_installation(temporary_store, spec)
+    launcher = ScriptedLauncher({spec.name: Script(hang=True, prefix_files=("partial",))})
+
+    def tick():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _install(launcher, spec, ui=DrivingUI(tick), overwrite=[spec.dag_hash()])
+
+    assert launcher.hanging[0].terminated
+    assert os.listdir(spec.prefix) == ["old_file"]
+    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+
+
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_keep_prefix_keeps_failed_overwrite(temporary_store, mock_packages):
+    """With keep_prefix, a failed overwrite install keeps what the build installed, and the
+    previous installation is removed."""
+    spec = _make_concrete("trivial-install-test-package")
+    _add_installation(temporary_store, spec)
+    launcher = ScriptedLauncher(
+        {spec.name: Script(exitcode=ExitCode.BUILD_ERROR, prefix_files=("partial",))}
+    )
+    with pytest.raises(spack.error.InstallError):
+        _install(launcher, spec, overwrite=[spec.dag_hash()], keep_prefix=True)
+
+    assert os.listdir(spec.prefix) == ["partial"]
+    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+
+
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_keep_prefix_does_not_apply_to_cache_miss(temporary_store, mock_packages):
+    """A binary cache miss is not a failed build: the previous installation is put back, also
+    with keep_prefix."""
+    spec = _make_concrete("trivial-install-test-package")
+    _add_installation(temporary_store, spec)
+    launcher = ScriptedLauncher(
+        {spec.name: Script(exitcode=ExitCode.BUILD_CACHE_MISS, prefix_files=())}
+    )
+    with pytest.raises(spack.error.InstallError):
+        _install(
+            launcher, spec, overwrite=[spec.dag_hash()], keep_prefix=True, root_policy="cache_only"
+        )
+
+    assert os.listdir(spec.prefix) == ["old_file"]
+    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+
+
+@pytest.mark.not_on_windows("Directory permissions do not stop a rename on Windows")
+@pytest.mark.skipif(getuid() == 0, reason="root ignores permission bits")
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_prefix_that_cannot_be_moved_fails_without_build(temporary_store, mock_packages):
+    """If the existing prefix cannot be moved out of the way, the build is not launched and
+    reported as failed, with the reason in its log. Other builds are still started."""
+    spec, other = _make_concrete("pkg-a"), _make_concrete("pkg-b")
+    _add_installation(temporary_store, spec)
+    launcher = ScriptedLauncher({other.name: Script()})
+    ui = RecordingUI()
+    installer = PackageInstaller(
+        [spec.package, other.package],
+        explicit=True,
+        ui=ui,
+        launcher=launcher,
+        overwrite=[spec.dag_hash()],
+        concurrent_packages=1,
+    )
+
+    parent = os.path.dirname(spec.prefix)
+    os.chmod(parent, 0o555)
+    try:
+        with pytest.raises(spack.error.InstallError, match=spec.name):
+            installer.install()
+    finally:
+        os.chmod(parent, 0o755)
+
+    assert [r.spec.name for r in launcher.requests] == [other.name]
+    assert ("state_changed", spec.dag_hash(), "failed") in ui.events
+    with open(installer.log_paths[spec.dag_hash()], encoding="utf-8") as f:
+        assert f"Cannot move {spec.prefix} out of the way" in f.read()
+    assert os.listdir(spec.prefix) == ["old_file"]
+    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+
+
+@pytest.mark.disable_clean_stage_check  # the build that is not launched keeps its log file
+def test_launch_error_restores_installation(temporary_store, mock_packages):
+    """If an overwrite build cannot be launched, the previous installation is put back."""
+    spec = _make_concrete("trivial-install-test-package")
+    _add_installation(temporary_store, spec)
+
+    def launch(request, jobserver):
+        raise OSError("cannot launch")
+
+    with pytest.raises(OSError, match="cannot launch"):
+        _install(launch, spec, overwrite=[spec.dag_hash()])
+
+    assert os.listdir(spec.prefix) == ["old_file"]
+    assert _siblings(spec) == [os.path.basename(spec.prefix)]
 
 
 def test_installed_from_binary_cache_message_sets_package_attr(temporary_store, mock_packages):

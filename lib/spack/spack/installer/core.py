@@ -11,6 +11,7 @@ import json
 import math
 import os
 import selectors
+import shutil
 import signal
 import sys
 import tempfile
@@ -45,7 +46,7 @@ from spack.installer.base import (
     IpcChannel,
     JobServerBase,
 )
-from spack.installer.build import BuildRequest, ChildInfo, start_build
+from spack.installer.build import BuildRequest, ChildInfo, PrefixPivoter, keeps_prefix, start_build
 from spack.installer.schedule import (
     AddSpecAction,
     BuildGraph,
@@ -230,6 +231,15 @@ def _signal_children(running_builds: Dict[str, ChildInfo], sig: signal.Signals) 
                 os.killpg(pid, sig)
         except OSError:
             pass
+
+
+def _append_to_log(log_path: str, message: str) -> None:
+    """Add an error of the parent process to the log of a build that is not running."""
+    try:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"{message}\n")
+    except OSError:
+        pass
 
 
 class PackageInstaller:
@@ -418,6 +428,8 @@ class PackageInstaller:
 
         failures: List[spack.spec.Spec] = []
         finished_builds: List[str] = []
+        # Failed prefixes and overwritten installations, removed after the event loop.
+        garbage: List[str] = []
 
         signal_events = SignalEvents(STOP_SIGNALS)
         stop_signals: List[int] = []
@@ -433,7 +445,7 @@ class PackageInstaller:
             blocked = False
             if self.pending_builds:
                 blocked = self._schedule_builds(
-                    selector, jobserver, retained_read_locks, database_actions
+                    selector, jobserver, retained_read_locks, database_actions, failures
                 )
                 self._run_ui_commands(jobserver)
                 self._flush_db_if_due(time.monotonic(), database_actions, retained_read_locks)
@@ -508,7 +520,13 @@ class PackageInstaller:
                 current_time = time.monotonic()
                 for build_id in finished_builds:
                     self._handle_finished_build(
-                        build_id, current_time, jobserver, selector, failures, database_actions
+                        build_id,
+                        current_time,
+                        jobserver,
+                        selector,
+                        failures,
+                        database_actions,
+                        garbage,
                     )
 
                 for signum in stop_signals:
@@ -551,7 +569,7 @@ class PackageInstaller:
                 # Try to schedule more builds, acquiring per-spec locks and jobserver tokens.
                 if self.capacity and self.pending_builds:
                     blocked = self._schedule_builds(
-                        selector, jobserver, retained_read_locks, database_actions
+                        selector, jobserver, retained_read_locks, database_actions, failures
                     )
 
                 # Flush finished builds to the database if a write is due. This runs after
@@ -610,9 +628,10 @@ class PackageInstaller:
             except Exception:
                 pass
 
-            # Release all held locks best-effort, so that one failure does not prevent the others
-            # from being released.
+            # The builds have exited: settle their prefixes, then release all held locks
+            # best-effort, so that one failure does not prevent the others from being released.
             for child in self.running_builds.values():
+                self._settle_prefix(child, child.exit_code, garbage)
                 child.release_prefix_lock()
 
             for lock in retained_read_locks:
@@ -642,6 +661,10 @@ class PackageInstaller:
             # VT100 processing and must happen after the final render.
             if terminal is not None:
                 terminal.teardown_output()
+
+            # Last, because it can take long; the signal handlers are restored.
+            for path in garbage:
+                shutil.rmtree(path, ignore_errors=True)
 
             # A signal, also one received during cleanup, takes precedence over other exceptions
             if stop_signal == signal.SIGINT:
@@ -685,16 +708,17 @@ class PackageInstaller:
         selector: selectors.BaseSelector,
         failures: List[spack.spec.Spec],
         database_actions: List[DatabaseAction],
+        garbage: List[str],
     ) -> None:
         """Handle a build that has finished. Remove from running_builds; release jobserver token;
-        update UI state; defer database insertion if successful; possibly reschedule if failed with
-        cache miss; register failures."""
+        settle the prefix; update UI state; defer database insertion if successful; possibly
+        reschedule if failed with cache miss; register failures."""
         build = self.running_builds.pop(dag_hash)
         self.capacity += 1
         jobserver.release()
         self.ui.on_jobs_changed(jobserver.num_jobs, jobserver.target_jobs)
         self._drain_child_output(build, selector)
-        exitcode = build.close(selector)
+        exitcode = self._settle_prefix(build, build.close(selector), garbage)
         self.report_data.finish_record(build.spec, exitcode, build.log_path)
 
         if exitcode == ExitCode.SUCCESS:
@@ -732,6 +756,20 @@ class PackageInstaller:
             # us terminating the build.
             failures.append(build.spec)
             self.ui.on_state_changed(dag_hash, "failed")
+
+    def _settle_prefix(self, build: ChildInfo, exitcode: int, garbage: List[str]) -> int:
+        """Keep or remove the prefix of a build that has exited, while its prefix lock is still
+        held. Returns the exit code, which is ``BUILD_ERROR`` if the prefix cannot be settled."""
+        if build.pivoter is None:
+            return exitcode
+        try:
+            path = build.pivoter.finish(keep=keeps_prefix(exitcode, self.keep_prefix))
+        except OSError as e:
+            _append_to_log(build.log_path, f"Cannot clean up {build.pivoter.prefix}: {e}")
+            return ExitCode.BUILD_ERROR
+        if path is not None:
+            garbage.append(path)
+        return exitcode
 
     def _try_expand_build_deps(self) -> None:
         """Try to expand build deps for specs with cache misses. Non-blocking: returns immediately
@@ -813,6 +851,7 @@ class PackageInstaller:
         jobserver: JobServerBase,
         retained_read_locks: List[spack.util.lock.Lock],
         database_actions: List[DatabaseAction],
+        failures: List[spack.spec.Spec],
     ) -> bool:
         """Try to schedule as many pending builds as possible.
 
@@ -847,7 +886,7 @@ class PackageInstaller:
             self.ui.on_state_changed(dag_hash, "finished")
         # Specs we can start building ourselves.
         for dag_hash, lock in result.to_start:
-            self._start(selector, jobserver, dag_hash, lock)
+            self._start(selector, jobserver, dag_hash, lock, failures)
         self.ui.on_blocked_changed(blocked and not self.running_builds)
         return blocked
 
@@ -873,8 +912,8 @@ class PackageInstaller:
         jobserver: JobServerBase,
         dag_hash: str,
         prefix_lock: spack.util.lock.Lock,
+        failures: List[spack.spec.Spec],
     ) -> None:
-        self.capacity -= 1
         explicit = dag_hash in self.explicit
         spec = self.build_graph.nodes[dag_hash]
         is_develop = spec.is_develop
@@ -894,7 +933,27 @@ class PackageInstaller:
                 )
                 os.close(log_fd)
                 self.log_paths[dag_hash] = log_path
+        log_path = self.log_paths[dag_hash]
 
+        # Move an existing prefix out of the way. A build that cannot start fresh is not launched.
+        pivoter: Optional[PrefixPivoter] = None
+        if not spec.external:
+            pivoter = PrefixPivoter(spec.prefix)
+            try:
+                pivoter.start()
+            except OSError as e:
+                _append_to_log(log_path, f"Cannot move {spec.prefix} out of the way: {e}")
+                prefix_lock.release_write()
+                jobserver.release()
+                self.ui.on_jobs_changed(jobserver.num_jobs, jobserver.target_jobs)
+                self.ui.on_build_added(self._build_info(spec, explicit, log_path))
+                self.report_data.start_record(spec)
+                self.report_data.finish_record(spec, ExitCode.BUILD_ERROR, log_path)
+                failures.append(spec)
+                self.ui.on_state_changed(dag_hash, "failed")
+                return
+
+        self.capacity -= 1
         request = BuildRequest(
             spec=spec,
             explicit=explicit,
@@ -910,12 +969,18 @@ class PackageInstaller:
             fake=self.fake,
             install_source=self.install_source,
             run_tests=run_tests,
-            log_path=self.log_paths[dag_hash],
+            log_path=log_path,
             stop_before=self.stop_before if is_root else None,
             stop_at=self.stop_at if is_root else None,
         )
-        child_info = self.launcher(request, jobserver)
+        try:
+            child_info = self.launcher(request, jobserver)
+        except BaseException:
+            if pivoter is not None:
+                pivoter.finish(keep=False)
+            raise
         child_info.prefix_lock = prefix_lock
+        child_info.pivoter = pivoter
         self.running_builds[dag_hash] = child_info
         child_info.register_with_selector(selector, dag_hash)
         self.ui.on_build_added(
