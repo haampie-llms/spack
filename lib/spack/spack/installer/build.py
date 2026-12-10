@@ -341,7 +341,7 @@ def install_from_buildcache(
 
 
 def keeps_prefix(exit_code: int, keep_prefix: bool) -> bool:
-    """Whether a build that exited with ``exit_code`` leaves its prefix in place."""
+    """Return whether the install prefix should be kept."""
     if exit_code == ExitCode.SUCCESS:
         return True
     # A binary cache miss is not a build failure, so keep_prefix does not apply
@@ -365,8 +365,10 @@ class PrefixPivoter:
             self.tmp_prefix = self._move_aside(OVERWRITE_BACKUP_SUFFIX)
 
     def finish(self, keep: bool) -> Optional[str]:
-        """Called after the build has exited: keep what it installed, or remove that and restore
-        the original prefix. Returns a directory for the caller to remove, if any."""
+        """Called after the build has exited. If keep is False, a cheap attempt to remove the
+        prefix is made, and if that fails the prefix is moved to a temporary location for the
+        caller to remove, once the event loop exits. The optional return value is a path to a
+        garbage dir to be removed later."""
         if keep:
             return self.tmp_prefix
 

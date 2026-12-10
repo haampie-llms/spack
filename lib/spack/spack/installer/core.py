@@ -346,8 +346,9 @@ class PackageInstaller:
         self.verbose = verbose
         self.running_builds: Dict[str, ChildInfo] = {}
         self.log_paths: Dict[str, str] = {}
-        #: Failed prefixes and overwritten installations, removed after the event loop
-        self.garbage: List[str] = []
+        #: A list of directories to be removed after the event loop exits; this is deferred to
+        #: avoid that the event loop blocks on removing a large prefix while builds are running.
+        self.deferred_garbage: List[str] = []
         self.ui = ui or TerminalUI(
             total=0,
             verbose=verbose,
@@ -621,7 +622,7 @@ class PackageInstaller:
             except Exception:
                 pass
 
-            # The builds have exited: keep or remove their prefixes, then release all held locks
+            # The builds have exited: remove their prefixes if needed, then release all held locks
             # best-effort, so that one failure does not prevent the others from being released.
             for child in self.running_builds.values():
                 self._finish_prefix(child, child.exit_code)
@@ -655,8 +656,10 @@ class PackageInstaller:
             if terminal is not None:
                 terminal.teardown_output()
 
-            # Last, because it can take long; the signal handlers are restored.
-            for path in self.garbage:
+            # Removal of garbage directories is deferred until after the event loop exits and
+            # signal handlers are restored. This way the user can ^C it in case it's slow, as it's
+            # not vital that garbage is removed.
+            for path in self.deferred_garbage:
                 fs.remove_linked_tree(path)
 
             # A signal, also one received during cleanup, takes precedence over other exceptions
@@ -750,8 +753,9 @@ class PackageInstaller:
             self.ui.on_state_changed(dag_hash, "failed")
 
     def _finish_prefix(self, build: ChildInfo, exitcode: int) -> int:
-        """Keep or remove the prefix of a build that has exited, while its prefix lock is still
-        held. Returns the exit code, which is ``BUILD_ERROR`` if that fails."""
+        """Called after a build has exited to clean up or defer cleanup of garbage directories.
+        That can be the prefix itself on failure, or a temporary dir when the original prefix was
+        moved out of the way. Returns the exit code, which is ``BUILD_ERROR`` if that fails."""
         if build.pivoter is None:
             return exitcode
         try:
@@ -760,7 +764,7 @@ class PackageInstaller:
             _append_to_log(build.log_path, f"Cannot clean up {build.pivoter.prefix}: {e}")
             return ExitCode.BUILD_ERROR
         if path is not None:
-            self.garbage.append(path)
+            self.deferred_garbage.append(path)
         return exitcode
 
     def _try_expand_build_deps(self) -> None:
