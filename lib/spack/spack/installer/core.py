@@ -621,10 +621,10 @@ class PackageInstaller:
             except Exception:
                 pass
 
-            # The builds have exited: settle their prefixes, then release all held locks
+            # The builds have exited: keep or remove their prefixes, then release all held locks
             # best-effort, so that one failure does not prevent the others from being released.
             for child in self.running_builds.values():
-                self._settle_prefix(child, child.exit_code)
+                self._finish_prefix(child, child.exit_code)
                 child.release_prefix_lock()
 
             for lock in retained_read_locks:
@@ -703,14 +703,14 @@ class PackageInstaller:
         database_actions: List[DatabaseAction],
     ) -> None:
         """Handle a build that has finished. Remove from running_builds; release jobserver token;
-        settle the prefix; update UI state; defer database insertion if successful; possibly
-        reschedule if failed with cache miss; register failures."""
+        keep or remove the prefix; update UI state; defer database insertion if successful;
+        possibly reschedule if failed with cache miss; register failures."""
         build = self.running_builds.pop(dag_hash)
         self.capacity += 1
         jobserver.release()
         self.ui.on_jobs_changed(jobserver.num_jobs, jobserver.target_jobs)
         self._drain_child_output(build, selector)
-        exitcode = self._settle_prefix(build, build.close(selector))
+        exitcode = self._finish_prefix(build, build.close(selector))
         self.report_data.finish_record(build.spec, exitcode, build.log_path)
 
         if exitcode == ExitCode.SUCCESS:
@@ -749,9 +749,9 @@ class PackageInstaller:
             failures.append(build.spec)
             self.ui.on_state_changed(dag_hash, "failed")
 
-    def _settle_prefix(self, build: ChildInfo, exitcode: int) -> int:
+    def _finish_prefix(self, build: ChildInfo, exitcode: int) -> int:
         """Keep or remove the prefix of a build that has exited, while its prefix lock is still
-        held. Returns the exit code, which is ``BUILD_ERROR`` if the prefix cannot be settled."""
+        held. Returns the exit code, which is ``BUILD_ERROR`` if that fails."""
         if build.pivoter is None:
             return exitcode
         try:

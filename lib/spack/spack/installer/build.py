@@ -121,7 +121,7 @@ class ChildInfo:
         #: Whether Ctrl-C in the terminal reaches the build too, so that it stops by itself
         self.receives_interrupt = receives_interrupt
         self.prefix_lock: Optional[spack.util.lock.Lock] = None
-        #: Settles the prefix when the build has exited; None for externals
+        #: Moves and removes the prefix directory; None for externals
         self.pivoter: Optional[PrefixPivoter] = None
         # Buffer for partially received state data from this child. Kept as raw bytes and split on
         # b"\n": the newline byte cannot occur inside a multi-byte UTF-8 sequence, so framing is
@@ -364,8 +364,8 @@ class PrefixPivoter:
             self.tmp_prefix = self._move_aside(OVERWRITE_BACKUP_SUFFIX)
 
     def finish(self, keep: bool) -> Optional[str]:
-        """Settle the prefix after the build has exited: keep what it installed, or remove that
-        and restore the original prefix. Returns a directory for the caller to remove, if any."""
+        """Called after the build has exited: keep what it installed, or remove that and restore
+        the original prefix. Returns a directory for the caller to remove, if any."""
         if keep:
             return self.tmp_prefix
 
