@@ -369,33 +369,23 @@ def test_keep_prefix_keeps_failed_overwrite(temporary_store, mock_packages):
 
 @pytest.mark.not_on_windows("Directory permissions do not stop a rename on Windows")
 @pytest.mark.skipif(getuid() == 0, reason="root ignores permission bits")
-@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
-def test_prefix_that_cannot_be_moved_fails_without_build(temporary_store, mock_packages):
-    """If the existing prefix cannot be moved out of the way, the build is not launched and
-    reported as failed, with the reason in its log. Other builds are still started."""
-    spec, other = _make_concrete("pkg-a"), _make_concrete("pkg-b")
+@pytest.mark.disable_clean_stage_check  # the build that is not launched keeps its log file
+def test_prefix_that_cannot_be_moved_stops_install(temporary_store, mock_packages):
+    """If the existing prefix cannot be moved out of the way, the build is not launched and the
+    previous installation stays."""
+    spec = _make_concrete("trivial-install-test-package")
     _add_installation(temporary_store, spec)
-    launcher = ScriptedLauncher({other.name: Script()})
-    installer = PackageInstaller(
-        [spec.package, other.package],
-        explicit=True,
-        ui=RecordingUI(),
-        launcher=launcher,
-        overwrite=[spec.dag_hash()],
-        concurrent_packages=1,
-    )
+    launcher = ScriptedLauncher({})
 
     parent = os.path.dirname(spec.prefix)
     os.chmod(parent, 0o555)
     try:
-        with pytest.raises(spack.error.InstallError, match=spec.name):
-            installer.install()
+        with pytest.raises(spack.error.InstallError, match="out of the way"):
+            _install(launcher, spec, overwrite=[spec.dag_hash()])
     finally:
         os.chmod(parent, 0o755)
 
-    assert [r.spec.name for r in launcher.requests] == [other.name]
-    with open(installer.log_paths[spec.dag_hash()], encoding="utf-8") as f:
-        assert f"Cannot move {spec.prefix} out of the way" in f.read()
+    assert launcher.requests == []
     assert os.listdir(spec.prefix) == ["old_file"]
     assert _siblings(spec) == [os.path.basename(spec.prefix)]
 

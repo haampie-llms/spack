@@ -444,7 +444,7 @@ class PackageInstaller:
             blocked = False
             if self.pending_builds:
                 blocked = self._schedule_builds(
-                    selector, jobserver, retained_read_locks, database_actions, failures
+                    selector, jobserver, retained_read_locks, database_actions
                 )
                 self._run_ui_commands(jobserver)
                 self._flush_db_if_due(time.monotonic(), database_actions, retained_read_locks)
@@ -562,7 +562,7 @@ class PackageInstaller:
                 # Try to schedule more builds, acquiring per-spec locks and jobserver tokens.
                 if self.capacity and self.pending_builds:
                     blocked = self._schedule_builds(
-                        selector, jobserver, retained_read_locks, database_actions, failures
+                        selector, jobserver, retained_read_locks, database_actions
                     )
 
                 # Flush finished builds to the database if a write is due. This runs after
@@ -843,7 +843,6 @@ class PackageInstaller:
         jobserver: JobServerBase,
         retained_read_locks: List[spack.util.lock.Lock],
         database_actions: List[DatabaseAction],
-        failures: List[spack.spec.Spec],
     ) -> bool:
         """Try to schedule as many pending builds as possible.
 
@@ -878,7 +877,7 @@ class PackageInstaller:
             self.ui.on_state_changed(dag_hash, "finished")
         # Specs we can start building ourselves.
         for dag_hash, lock in result.to_start:
-            self._start(selector, jobserver, dag_hash, lock, failures)
+            self._start(selector, jobserver, dag_hash, lock)
         self.ui.on_blocked_changed(blocked and not self.running_builds)
         return blocked
 
@@ -904,7 +903,6 @@ class PackageInstaller:
         jobserver: JobServerBase,
         dag_hash: str,
         prefix_lock: spack.util.lock.Lock,
-        failures: List[spack.spec.Spec],
     ) -> None:
         explicit = dag_hash in self.explicit
         spec = self.build_graph.nodes[dag_hash]
@@ -927,23 +925,16 @@ class PackageInstaller:
                 self.log_paths[dag_hash] = log_path
         log_path = self.log_paths[dag_hash]
 
-        # Move an existing prefix out of the way. A build that cannot start fresh is not launched.
+        # Move an existing prefix out of the way
         pivoter: Optional[PrefixPivoter] = None
         if not spec.external:
             pivoter = PrefixPivoter(spec.prefix)
             try:
                 pivoter.start()
             except OSError as e:
-                _append_to_log(log_path, f"Cannot move {spec.prefix} out of the way: {e}")
-                prefix_lock.release_write()
-                jobserver.release()
-                self.ui.on_jobs_changed(jobserver.num_jobs, jobserver.target_jobs)
-                self.ui.on_build_added(self._build_info(spec, explicit, log_path))
-                self.report_data.start_record(spec)
-                self.report_data.finish_record(spec, ExitCode.BUILD_ERROR, log_path)
-                failures.append(spec)
-                self.ui.on_state_changed(dag_hash, "failed")
-                return
+                raise spack.error.InstallError(
+                    f"Cannot move {spec.prefix} out of the way: {e}"
+                ) from e
 
         self.capacity -= 1
         request = BuildRequest(
