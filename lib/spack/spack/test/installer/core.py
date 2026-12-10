@@ -367,43 +367,72 @@ def test_keep_prefix_keeps_failed_overwrite(temporary_store, mock_packages):
     assert _siblings(spec) == [os.path.basename(spec.prefix)]
 
 
+def _assert_failed_without_build(installer, launcher, spec, other, message):
+    """The build of ``spec`` was not launched and has ``message`` in its log, its previous
+    installation is in place, and the build of ``other`` was launched."""
+    assert [r.spec.name for r in launcher.requests] == [other.name]
+    with open(installer.log_paths[spec.dag_hash()], encoding="utf-8") as f:
+        assert message in f.read()
+    assert os.listdir(spec.prefix) == ["old_file"]
+    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+
+
 @pytest.mark.not_on_windows("Directory permissions do not stop a rename on Windows")
 @pytest.mark.skipif(getuid() == 0, reason="root ignores permission bits")
-@pytest.mark.disable_clean_stage_check  # the build that is not launched keeps its log file
-def test_prefix_that_cannot_be_moved_stops_install(temporary_store, mock_packages):
-    """If the existing prefix cannot be moved out of the way, the build is not launched and the
-    previous installation stays."""
-    spec = _make_concrete("trivial-install-test-package")
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_prefix_that_cannot_be_moved_fails_without_build(temporary_store, mock_packages):
+    """If the existing prefix cannot be moved out of the way, the build is not launched and
+    reported as failed. Other builds are still started."""
+    spec, other = _make_concrete("pkg-a"), _make_concrete("pkg-b")
     _add_installation(temporary_store, spec)
-    launcher = ScriptedLauncher({})
+    launcher = ScriptedLauncher({other.name: Script()})
+    installer = PackageInstaller(
+        [spec.package, other.package],
+        explicit=True,
+        ui=RecordingUI(),
+        launcher=launcher,
+        overwrite=[spec.dag_hash()],
+        concurrent_packages=1,
+    )
 
     parent = os.path.dirname(spec.prefix)
     os.chmod(parent, 0o555)
     try:
-        with pytest.raises(spack.error.InstallError, match="out of the way"):
-            _install(launcher, spec, overwrite=[spec.dag_hash()])
+        with pytest.raises(spack.error.InstallError, match=spec.name):
+            installer.install()
     finally:
         os.chmod(parent, 0o755)
 
-    assert launcher.requests == []
-    assert os.listdir(spec.prefix) == ["old_file"]
-    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+    _assert_failed_without_build(
+        installer, launcher, spec, other, f"Cannot move {spec.prefix} out of the way"
+    )
 
 
-@pytest.mark.disable_clean_stage_check  # the build that is not launched keeps its log file
-def test_launch_error_restores_installation(temporary_store, mock_packages):
-    """If an overwrite build cannot be launched, the previous installation is put back."""
-    spec = _make_concrete("trivial-install-test-package")
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_launch_error_fails_without_build(temporary_store, mock_packages):
+    """If a build cannot be launched, it is reported as failed and the previous installation is
+    put back. Other builds are still started."""
+    spec, other = _make_concrete("pkg-a"), _make_concrete("pkg-b")
     _add_installation(temporary_store, spec)
+    launcher = ScriptedLauncher({other.name: Script()})
 
     def launch(request, jobserver):
-        raise OSError("cannot launch")
+        if request.spec.name == spec.name:
+            raise OSError("cannot launch")
+        return launcher(request, jobserver)
 
-    with pytest.raises(OSError, match="cannot launch"):
-        _install(launch, spec, overwrite=[spec.dag_hash()])
+    installer = PackageInstaller(
+        [spec.package, other.package],
+        explicit=True,
+        ui=RecordingUI(),
+        launcher=launch,
+        overwrite=[spec.dag_hash()],
+        concurrent_packages=1,
+    )
+    with pytest.raises(spack.error.InstallError, match=spec.name):
+        installer.install()
 
-    assert os.listdir(spec.prefix) == ["old_file"]
-    assert _siblings(spec) == [os.path.basename(spec.prefix)]
+    _assert_failed_without_build(installer, launcher, spec, other, "cannot launch")
 
 
 def test_installed_from_binary_cache_message_sets_package_attr(temporary_store, mock_packages):

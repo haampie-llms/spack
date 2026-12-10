@@ -444,7 +444,7 @@ class PackageInstaller:
             blocked = False
             if self.pending_builds:
                 blocked = self._schedule_builds(
-                    selector, jobserver, retained_read_locks, database_actions
+                    selector, jobserver, retained_read_locks, database_actions, failures
                 )
                 self._run_ui_commands(jobserver)
                 self._flush_db_if_due(time.monotonic(), database_actions, retained_read_locks)
@@ -562,7 +562,7 @@ class PackageInstaller:
                 # Try to schedule more builds, acquiring per-spec locks and jobserver tokens.
                 if self.capacity and self.pending_builds:
                     blocked = self._schedule_builds(
-                        selector, jobserver, retained_read_locks, database_actions
+                        selector, jobserver, retained_read_locks, database_actions, failures
                     )
 
                 # Flush finished builds to the database if a write is due. This runs after
@@ -843,6 +843,7 @@ class PackageInstaller:
         jobserver: JobServerBase,
         retained_read_locks: List[spack.util.lock.Lock],
         database_actions: List[DatabaseAction],
+        failures: List[spack.spec.Spec],
     ) -> bool:
         """Try to schedule as many pending builds as possible.
 
@@ -877,7 +878,7 @@ class PackageInstaller:
             self.ui.on_state_changed(dag_hash, "finished")
         # Specs we can start building ourselves.
         for dag_hash, lock in result.to_start:
-            self._start(selector, jobserver, dag_hash, lock)
+            self._start(selector, jobserver, dag_hash, lock, failures)
         self.ui.on_blocked_changed(blocked and not self.running_builds)
         return blocked
 
@@ -903,6 +904,7 @@ class PackageInstaller:
         jobserver: JobServerBase,
         dag_hash: str,
         prefix_lock: spack.util.lock.Lock,
+        failures: List[spack.spec.Spec],
     ) -> None:
         explicit = dag_hash in self.explicit
         spec = self.build_graph.nodes[dag_hash]
@@ -932,11 +934,10 @@ class PackageInstaller:
             try:
                 pivoter.start()
             except OSError as e:
-                raise spack.error.InstallError(
-                    f"Cannot move {spec.prefix} out of the way: {e}"
-                ) from e
+                msg = f"Cannot move {spec.prefix} out of the way: {e}"
+                self._fail_to_start(dag_hash, prefix_lock, jobserver, failures, msg)
+                return
 
-        self.capacity -= 1
         request = BuildRequest(
             spec=spec,
             explicit=explicit,
@@ -958,10 +959,15 @@ class PackageInstaller:
         )
         try:
             child_info = self.launcher(request, jobserver)
-        except BaseException:
+        except BaseException as e:
             if pivoter is not None:
                 pivoter.finish(keep=False)
-            raise
+            if not isinstance(e, OSError):
+                raise
+            msg = f"Cannot start the build of {spec.name}: {e}"
+            self._fail_to_start(dag_hash, prefix_lock, jobserver, failures, msg)
+            return
+        self.capacity -= 1
         child_info.prefix_lock = prefix_lock
         child_info.pivoter = pivoter
         self.running_builds[dag_hash] = child_info
@@ -970,6 +976,27 @@ class PackageInstaller:
             self._build_info(child_info.spec, explicit=explicit, log_path=child_info.log_path)
         )
         self.report_data.start_record(spec)
+
+    def _fail_to_start(
+        self,
+        dag_hash: str,
+        prefix_lock: spack.util.lock.Lock,
+        jobserver: JobServerBase,
+        failures: List[spack.spec.Spec],
+        message: str,
+    ) -> None:
+        """Register a build that could not be started as failed, with the reason in its log."""
+        spec = self.build_graph.nodes[dag_hash]
+        log_path = self.log_paths[dag_hash]
+        _append_to_log(log_path, message)
+        prefix_lock.release_write()
+        jobserver.release()
+        self.ui.on_jobs_changed(jobserver.num_jobs, jobserver.target_jobs)
+        self.ui.on_build_added(self._build_info(spec, dag_hash in self.explicit, log_path))
+        self.report_data.start_record(spec)
+        self.report_data.finish_record(spec, ExitCode.BUILD_ERROR, log_path)
+        failures.append(spec)
+        self.ui.on_state_changed(dag_hash, "failed")
 
     def _build_info(
         self, spec: spack.spec.Spec, explicit: bool, log_path: Optional[str] = None
