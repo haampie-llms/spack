@@ -16,6 +16,7 @@ import tempfile
 from typing import List, Tuple
 
 import spack.concretize
+import spack.config
 import spack.error
 import spack.sandbox
 import spack.spec
@@ -140,12 +141,27 @@ class MockSandbox(spack.sandbox.Sandbox):
         self.apply_calls.append(block_network)
 
 
+@pytest.fixture
+def private_tmp(tmp_path: pathlib.Path, monkeypatch, working_env):
+    """A directory that _enable_sandbox can make the temp directory of this process."""
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    path = tmp_path / "private-tmp"
+    path.mkdir()
+    return str(path)
+
+
 def test_enable_sandbox_paths(
-    config, mock_packages, monkeypatch, temporary_store: spack.store.Store, tmp_path: pathlib.Path
+    mutable_config,
+    mock_packages,
+    monkeypatch,
+    temporary_store: spack.store.Store,
+    tmp_path: pathlib.Path,
+    private_tmp,
 ):
     """Test that _enable_sandbox in the installer calls allow_read/allow_write correctly."""
     mock_sandbox = MockSandbox()
     monkeypatch.setattr(spack.sandbox, "get_sandbox", lambda: mock_sandbox)
+    system_tmp = pathlib.Path(tempfile.gettempdir()).resolve()
 
     spec = spack.concretize.concretize_one("dependent-install")
 
@@ -159,6 +175,11 @@ def test_enable_sandbox_paths(
 
     custom_write = tmp_path / "custom_write"
     custom_write.mkdir()
+
+    log_path = tmp_path / "build.log"
+    log_path.touch()
+    fifo_path = tmp_path / "jobserver_fifo"
+    os.mkfifo(fifo_path)
 
     # Create a symlink to verify original vs resolved path logic
     custom_read_target = tmp_path / "custom_read_target"
@@ -177,7 +198,7 @@ def test_enable_sandbox_paths(
         "allow_network": True,
     }
 
-    _enable_sandbox(config, spec, str(stage_path))
+    _enable_sandbox(config, spec, str(stage_path), private_tmp, str(log_path), str(fifo_path))
 
     allow_read_resolved = [c[1] for c in mock_sandbox.read_calls]
     for dep in spec.traverse(root=False):
@@ -189,14 +210,34 @@ def test_enable_sandbox_paths(
 
     # Verify sbang read
     assert sbang_file.resolve() in allow_read_resolved
+    assert log_path.resolve() in allow_read_resolved
 
     allow_write_resolved = [c[1] for c in mock_sandbox.write_calls]
     assert stage_path.resolve() in allow_write_resolved
     assert pathlib.Path(spec.prefix).resolve() in allow_write_resolved
     assert custom_write.resolve() in allow_write_resolved
-    assert pathlib.Path(tempfile.gettempdir()).resolve() in allow_write_resolved
+    assert pathlib.Path(private_tmp).resolve() in allow_write_resolved
+    assert fifo_path.resolve() in allow_write_resolved
+    assert system_tmp not in allow_write_resolved
+    assert log_path.resolve() not in allow_write_resolved
 
     assert mock_sandbox.apply_calls == [False]
+
+
+def test_enable_sandbox_sets_temp_directory(
+    mutable_config, mock_packages, monkeypatch, mock_stage, private_tmp
+):
+    """Test that the build gets a temp directory of its own, and that the stage root is no longer
+    configured relative to the temp directory."""
+    monkeypatch.setattr(spack.sandbox, "get_sandbox", MockSandbox)
+    spack.config.CONFIG.set("config:build_stage", ["$tempdir/$user/spack-stage"])
+    spec = spack.concretize.concretize_one("trivial-install-test-package")
+
+    _enable_sandbox({"enable": True}, spec, "", private_tmp, "", None)
+
+    assert tempfile.gettempdir() == private_tmp
+    assert [os.environ[var] for var in ("TMPDIR", "TMP", "TEMP")] == [private_tmp] * 3
+    assert spack.config.CONFIG.get("config:build_stage")[0] == mock_stage
 
 
 def test_enable_sandbox_unsupported(monkeypatch, capfd):
@@ -207,20 +248,22 @@ def test_enable_sandbox_unsupported(monkeypatch, capfd):
         raise spack.sandbox.SandboxError("unsupported")
 
     monkeypatch.setattr(spack.sandbox, "get_sandbox", unsupported)
-    _enable_sandbox({"enable": "auto"}, spack.spec.Spec(), "")
+    _enable_sandbox({"enable": "auto"}, spack.spec.Spec(), "", "", "", None)
     assert "Building without sandbox: unsupported" in capfd.readouterr().out
     with pytest.raises(spack.error.InstallError, match="unsupported"):
-        _enable_sandbox({"enable": True}, spack.spec.Spec(), "")
+        _enable_sandbox({"enable": True}, spack.spec.Spec(), "", "", "", None)
 
 
 @pytest.mark.parametrize("supported", [True, False])
-def test_enable_sandbox_auto_network(supported, config, mock_packages, monkeypatch, capfd):
+def test_enable_sandbox_auto_network(
+    supported, mutable_config, mock_packages, monkeypatch, capfd, private_tmp
+):
     """Test that enable: auto blocks network access only when the sandbox supports it."""
     mock_sandbox = MockSandbox()
     mock_sandbox.supports_network_blocking = supported
     monkeypatch.setattr(spack.sandbox, "get_sandbox", lambda: mock_sandbox)
     spec = spack.concretize.concretize_one("trivial-install-test-package")
-    _enable_sandbox({"enable": "auto", "allow_network": False}, spec, "")
+    _enable_sandbox({"enable": "auto", "allow_network": False}, spec, "", private_tmp, "", None)
     assert mock_sandbox.apply_calls == [supported]
     assert ("Building without network sandbox" in capfd.readouterr().out) is not supported
 

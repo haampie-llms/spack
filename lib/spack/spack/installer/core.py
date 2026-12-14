@@ -641,6 +641,7 @@ class PackageInstaller:
             # best-effort, so that one failure does not prevent the others from being released.
             for child in self.running_builds.values():
                 self._finish_prefix(child, child.exit_code)
+                self._remove_tmp_dir(child)
                 child.release_prefix_lock()
 
             for lock in retained_read_locks:
@@ -734,6 +735,7 @@ class PackageInstaller:
         build = self.running_builds.pop(dag_hash)
         self._drain_child_output(build, selector)
         exitcode = self._finish_prefix(build, build.close(selector))
+        self._remove_tmp_dir(build)
 
         if build.push:
             self._release_slot(jobserver)
@@ -840,6 +842,16 @@ class PackageInstaller:
             os.rmdir(os.path.join(spack.stage.stage_root(spack.config.CONFIG), name))
         except OSError:
             pass
+
+    def _remove_tmp_dir(self, build: ChildInfo) -> None:
+        """Remove the directory for temporary files of a build that has exited. If the build did
+        not get to empty it, that is deferred until the event loop exits."""
+        if build.tmp_path is None:
+            return
+        try:
+            os.rmdir(build.tmp_path)
+        except OSError:
+            self.deferred_garbage.append(build.tmp_path)
 
     def _finish_prefix(self, build: ChildInfo, exitcode: int) -> int:
         """Called after a build has exited to clean up or defer cleanup of garbage directories.
@@ -1023,11 +1035,18 @@ class PackageInstaller:
             self.log_paths[dag_hash] = log_path
         log_path = self.log_paths[dag_hash]
 
+        # A short name, since this is where the build creates UNIX sockets
+        tmp_path = tempfile.mkdtemp(
+            prefix=f"{spack.stage.stage_prefix}tmp-",
+            dir=spack.stage.stage_root(spack.config.CONFIG),
+        )
+
         # Move an existing prefix out of the way
         pivoter = PrefixPivoter(spec.prefix)
         try:
             pivoter.start()
         except OSError as e:
+            os.rmdir(tmp_path)
             msg = f"Cannot move {spec.prefix} out of the way: {e}"
             self._fail_to_start(dag_hash, prefix_lock, jobserver, failures, msg)
             return
@@ -1048,6 +1067,7 @@ class PackageInstaller:
             install_source=self.install_source,
             run_tests=run_tests,
             log_path=log_path,
+            tmp_path=tmp_path,
             stop_before=self.stop_before if is_root else None,
             stop_at=self.stop_at if is_root else None,
         )
@@ -1055,6 +1075,7 @@ class PackageInstaller:
             child_info = self.launcher(request, jobserver)
         except BaseException as e:
             pivoter.finish(keep=False)
+            os.rmdir(tmp_path)
             if not isinstance(e, OSError):
                 raise
             msg = f"Cannot start the build of {spec.name}: {e}"
@@ -1063,6 +1084,7 @@ class PackageInstaller:
         self.capacity -= 1
         child_info.prefix_lock = prefix_lock
         child_info.pivoter = pivoter
+        child_info.tmp_path = tmp_path
         self.running_builds[dag_hash] = child_info
         child_info.register_with_selector(selector, dag_hash)
         self.ui.on_build_added(

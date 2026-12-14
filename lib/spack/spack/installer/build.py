@@ -35,6 +35,7 @@ import spack.mirrors.mirror
 import spack.repo
 import spack.sandbox
 import spack.spec
+import spack.stage
 import spack.store
 import spack.url_buildcache
 import spack.util.filesystem as fs
@@ -98,6 +99,7 @@ class ChildInfo:
         "receives_interrupt",
         "prefix_lock",
         "pivoter",
+        "tmp_path",
         "push",
         "echo",
         "state_buffer",
@@ -125,6 +127,8 @@ class ChildInfo:
         self.prefix_lock: Optional[spack.util.lock.Lock] = None
         #: Moves and removes the prefix directory; None for a push job
         self.pivoter: Optional[PrefixPivoter] = None
+        #: Directory for temporary files of the build; None for a push job
+        self.tmp_path: Optional[str] = None
         #: Whether this is a push job
         self.push = False
         #: Whether the job was told to forward its output to this process
@@ -418,6 +422,8 @@ class BuildRequest(NamedTuple):
     install_source: bool
     run_tests: bool
     log_path: str
+    #: Empty directory for temporary files, which the build empties again when it exits
+    tmp_path: str
     stop_before: Optional[str]
     stop_at: Optional[str]
 
@@ -552,7 +558,7 @@ def install_job(
     exit_code = ExitCode.SUCCESS
 
     try:
-        _install(request, state_stream, spack.store.STORE)
+        _install(request, state_stream, spack.store.STORE, makeflags.fifo_path)
     except spack.error.StopPhase:
         exit_code = ExitCode.STOPPED_AT_PHASE
     except ProcessError as e:
@@ -584,6 +590,11 @@ def install_job(
             fs.remove_directory_contents(spec.prefix)
         except OSError:
             pass  # the parent process moves what is left out of the way
+
+    try:
+        fs.remove_directory_contents(request.tmp_path)
+    except OSError:
+        pass  # the parent process removes what is left
 
     send_exit(exit_code, state_stream)
     sys.exit(exit_code)
@@ -683,7 +694,14 @@ def _archive_build_metadata(pkg: "spack.package_base.PackageBase") -> None:
         spack.util.tty.debug(e)
 
 
-def _enable_sandbox(config: dict, spec: spack.spec.Spec, stage_path: str) -> None:
+def _enable_sandbox(
+    config: dict,
+    spec: spack.spec.Spec,
+    stage_path: str,
+    tmp_path: str,
+    log_path: str,
+    fifo_path: Optional[str],
+) -> None:
     enable = config.get("enable", False)
     if not enable:
         return
@@ -702,11 +720,14 @@ def _enable_sandbox(config: dict, spec: spack.spec.Spec, stage_path: str) -> Non
 
     sandbox.allow_write(stage_path)
     sandbox.allow_write(spec.prefix)
-
-    # POSIX prescribes /tmp and /dev/null are present. In the future we can consider setting
-    # TMPPATH to a sibling of the stage path to isolate concurrent builds better.
-    sandbox.allow_write(tempfile.gettempdir())
+    sandbox.allow_write(tmp_path)
     sandbox.allow_write(os.devnull)
+
+    # Two files in directories the build has no access to: make opens the jobserver FIFO, and
+    # the log is read when it is installed.
+    if fifo_path is not None:
+        sandbox.allow_write(fifo_path)
+    sandbox.allow_read(log_path)
 
     # Allow read access to sbang, which might be needed to run build scripts.
     sandbox.allow_read(os.path.join(spack.store.STORE.unpadded_root, "bin", "sbang"))
@@ -724,10 +745,19 @@ def _enable_sandbox(config: dict, spec: spack.spec.Spec, stage_path: str) -> Non
         spack.util.tty.msg("Building without network sandbox: not supported by the kernel")
         block_network = False
 
+    # The stage root may be configured relative to the temp directory, which changes below
+    stage_root = spack.stage.stage_root(spack.config.CONFIG)
+
     try:
         sandbox.apply(block_network=block_network)
     except spack.sandbox.SandboxError as e:
         raise spack.error.InstallError(f"Cannot enable build sandbox: {e}") from e
+
+    # The system temp directory is shared with other builds, and not writable
+    for var in ("TMPDIR", "TMP", "TEMP"):
+        os.environ[var] = tmp_path
+    tempfile.tempdir = tmp_path
+    spack.config.CONFIG.set("config:build_stage", [stage_root], scope="command_line")
 
 
 def _rewire_no_db(
@@ -750,7 +780,10 @@ def _rewire_no_db(
 
 
 def _install(
-    request: BuildRequest, state_stream: io.TextIOWrapper, store: spack.store.Store
+    request: BuildRequest,
+    state_stream: io.TextIOWrapper,
+    store: spack.store.Store,
+    fifo_path: Optional[str] = None,
 ) -> None:
     """Install a spec from build cache or source."""
     spec, explicit, install_policy = request.spec, request.explicit, request.install_policy
@@ -794,6 +827,11 @@ def _install(
 
     stage = pkg.stage
     stage.keep = request.keep_stage
+
+    # Resources and patches are staged in the temporary directory, so that only the stage of the
+    # package itself is left in the stage root.
+    for secondary in stage[1:]:
+        secondary.path = os.path.join(request.tmp_path, secondary.name)
 
     # Then try a source build.
     with stage:
@@ -846,7 +884,14 @@ def _install(
         if stop_at is not None and stop_at not in builder.phases:
             raise spack.error.InstallError(f"'{stop_at}' is not a valid phase for {pkg.name}")
 
-        _enable_sandbox(spack.config.CONFIG.get("config:sandbox", {}), spec, stage.path)
+        _enable_sandbox(
+            spack.config.CONFIG.get("config:sandbox", {}),
+            spec,
+            stage.path,
+            request.tmp_path,
+            request.log_path,
+            fifo_path,
+        )
 
         for phase in builder:
             if stop_before is not None and phase.name == stop_before:
