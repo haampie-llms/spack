@@ -11,8 +11,10 @@ import time
 
 import pytest
 
+import spack.config
 import spack.error
 import spack.spec
+import spack.stage
 from spack.config import Configuration
 from spack.installer.base import STOP_SIGNALS, ExitCode
 from spack.installer.build import PushRequest
@@ -278,6 +280,53 @@ def test_external_is_recorded_without_a_job(temporary_store, mock_packages):
     record = _record(temporary_store, dep)
     assert record is not None and record.installed
     assert ("state_changed", dep.dag_hash(), "finished") in ui.events
+
+
+@pytest.mark.disable_clean_stage_check  # the log file is kept in the stage root
+@pytest.mark.parametrize(
+    "script,kwargs",
+    [
+        (Script(), {"keep_stage": True}),
+        # a build that could not empty its temporary directory
+        (Script(tmp_files=("file",)), {"keep_stage": True}),
+        (Script(exitcode=ExitCode.BUILD_ERROR, tmp_files=("file",)), {}),
+    ],
+)
+def test_build_gets_temporary_directory(script, kwargs, temporary_store, mock_packages):
+    """A build gets an empty directory in the stage root for its temporary files, which is removed
+    whether the build succeeds or not, and also when the stage is kept."""
+    spec = _make_concrete("trivial-install-test-package")
+    seen = []
+
+    def launch(request, jobserver):
+        seen.append((os.path.dirname(request.tmp_path), os.listdir(request.tmp_path)))
+        return launcher(request, jobserver)
+
+    launcher = ScriptedLauncher({spec.name: script})
+    try:
+        _install(launch, spec, **kwargs)
+    except spack.error.InstallError:
+        assert script.exitcode != ExitCode.SUCCESS
+
+    assert seen == [(spack.stage.stage_root(spack.config.CONFIG), [])]
+    assert not os.path.exists(launcher.requests[0].tmp_path)
+
+
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_temporary_directory_is_removed_if_build_cannot_be_launched(
+    temporary_store, mock_packages
+):
+    spec = _make_concrete("trivial-install-test-package")
+    tmp_paths = []
+
+    def launch(request, jobserver):
+        tmp_paths.append(request.tmp_path)
+        raise OSError("cannot launch")
+
+    with pytest.raises(spack.error.InstallError):
+        _install(launch, spec)
+
+    assert tmp_paths and not os.path.exists(tmp_paths[0])
 
 
 def _add_installation(store, spec):

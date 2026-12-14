@@ -255,6 +255,7 @@ class FifoMakeflags(Makeflags):
     """MAKEFLAGS in fifo style, which gmake 4.4 and later understand."""
 
     __slots__ = ("fifo_path", "num_jobs")
+    fifo_path: str
 
     def __init__(self, fifo_path: str, num_jobs: int) -> None:
         self.fifo_path = fifo_path
@@ -273,6 +274,7 @@ class PipeMakeflags(Makeflags):
     """
 
     __slots__ = ("fifo_path", "flag")
+    fifo_path: str
 
     def __init__(self, fifo_path: str, flag: str) -> None:
         self.fifo_path = fifo_path

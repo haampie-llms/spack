@@ -221,6 +221,9 @@ class Makeflags(abc.ABC):
 
     __slots__ = ()
 
+    #: Path of the jobserver FIFO, if there is one
+    fifo_path: Optional[str] = None
+
     @abc.abstractmethod
     def apply(self, env: MutableMapping[str, str]) -> None:
         """Set MAKEFLAGS in the given environment, if there is anything to set."""
