@@ -174,7 +174,9 @@ Spack can run builds in an unprivileged sandbox to restrict filesystem and netwo
 This opt-in feature requires Linux 5.13+ with Landlock support (network restrictions require Linux 6.7+).
 Sandboxing is meant for build reproducibility and bug containment rather than acting as a strict security boundary, as package recipes still execute outside the sandbox ahead of the build.
 
-When enabled, the stage directory, install prefix, system temp directory and ``/dev/null`` are implicitly writable.
+When enabled, the stage directory, install prefix, a temporary directory of the build and ``/dev/null`` are implicitly writable.
+``TMPDIR`` points to that temporary directory, which is removed when the build exits.
+Build tools that write to ``/tmp`` regardless of ``TMPDIR`` need ``/tmp`` in ``allow_write``.
 Spack-installed dependencies (excluding externals) are implicitly readable.
 All other paths must be explicitly allowed in configuration:
 

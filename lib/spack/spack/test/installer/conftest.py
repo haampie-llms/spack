@@ -117,6 +117,8 @@ class Script(NamedTuple):
     receives_interrupt: bool = False
     #: Files in the prefix when the build exits; None for a build that does not create its prefix.
     prefix_files: Optional[Tuple[str, ...]] = None
+    #: Files the build leaves in its temporary directory.
+    tmp_files: Tuple[str, ...] = ()
 
 
 class FakeBuild:
@@ -192,6 +194,9 @@ class ScriptedLauncher:
             os.makedirs(request.spec.prefix)
             for name in script.prefix_files:
                 open(os.path.join(request.spec.prefix, name), "wb").close()
+        for name in script.tmp_files:
+            assert isinstance(request, BuildRequest)
+            open(os.path.join(request.tmp_path, name), "wb").close()
         build = FakeBuild(script.exitcode, channels, script.ignore_terminate)
         self.builds.append(build)
         if script.hang:
