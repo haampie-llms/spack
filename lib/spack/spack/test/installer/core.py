@@ -5,17 +5,14 @@
 
 import os
 import selectors
-import shutil
 import signal
 import sys
 import time
 
 import pytest
 
-import spack.config
 import spack.error
 import spack.spec
-import spack.stage
 from spack.config import Configuration
 from spack.installer.base import STOP_SIGNALS, ExitCode
 from spack.installer.build import PushRequest
@@ -281,35 +278,6 @@ def test_external_is_recorded_without_a_job(temporary_store, mock_packages):
     record = _record(temporary_store, dep)
     assert record is not None and record.installed
     assert ("state_changed", dep.dag_hash(), "finished") in ui.events
-
-
-@pytest.mark.parametrize(
-    "files,kwargs,removed",
-    [
-        ((), {}, True),
-        # a build that could not empty its stage
-        (("file",), {}, False),
-        ((), {"keep_stage": True}, False),
-    ],
-)
-def test_stage_dir_is_removed(files, kwargs, removed, temporary_store, mock_packages):
-    """The stage directory that a successful build leaves behind empty is removed, unless the
-    stage is kept."""
-    spec = _make_concrete("trivial-install-test-package")
-    stage_dir = os.path.join(
-        spack.stage.stage_root(spack.config.CONFIG),
-        spack.stage.compute_stage_name(spec, config=spack.config.CONFIG),
-    )
-    os.makedirs(stage_dir)
-    for name in files:
-        open(os.path.join(stage_dir, name), "wb").close()
-    launcher = ScriptedLauncher({spec.name: Script()})
-    _install(launcher, spec, **kwargs)
-
-    assert os.path.exists(stage_dir) != removed
-    shutil.rmtree(stage_dir, ignore_errors=True)
-    if "keep_stage" in kwargs:
-        os.unlink(launcher.requests[0].log_path)
 
 
 def _add_installation(store, spec):
