@@ -351,6 +351,18 @@ def test_prototype_matches_a_constraint_on_its_compiler(prototype):
     assert s.satisfies(f"%{compiler.name}@{compiler.version}")
 
 
+@pytest.mark.parametrize("valid_versions,expected", [(":", "1.0.0"), ("1.1", "1.1.0")])
+def test_select_best_version_skips_deprecated(valid_versions, expected, mock_packages):
+    """Bootstrapping from sources prefers a version that is not deprecated, and falls back to
+    a deprecated one only if every version in the range is deprecated."""
+    pkg_cls = mock_packages.get_pkg_class("deprecated-versions")
+    node = spack.spec.Spec("deprecated-versions")
+    spack.bootstrap.clingo._select_best_version(
+        pkg_cls=pkg_cls, node=node, valid_versions=valid_versions
+    )
+    assert node.satisfies(f"@={expected}")
+
+
 def test_no_bootstrapping_sources_enabled(mutable_config):
     """Tests the message raised when no source is trusted."""
     mutable_config.set("bootstrap:trusted", {})
