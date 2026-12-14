@@ -757,6 +757,8 @@ class PackageInstaller:
             build.prefix_lock = None
             self.build_graph.enqueue_parents(dag_hash, self.pending_builds)
             self.next_database_write = current_time + DATABASE_WRITE_INTERVAL
+            if not self.keep_stage and not build.spec.is_develop:
+                self._remove_stage_dir(build.spec)
             if self._is_pushed(build.spec):
                 self._start_push(build, jobserver, selector, push_failures)
             else:
@@ -829,6 +831,15 @@ class PackageInstaller:
         # The UI does not know that this is another process
         if build.echo:
             self._set_echo(dag_hash, True)
+
+    def _remove_stage_dir(self, spec: spack.spec.Spec) -> None:
+        """Remove the stage directory of a build that has emptied it. A sandboxed build cannot do
+        that, unless it can write to the stage root."""
+        name = spack.stage.compute_stage_name(spec, config=spack.config.CONFIG)
+        try:
+            os.rmdir(os.path.join(spack.stage.stage_root(spack.config.CONFIG), name))
+        except OSError:
+            pass
 
     def _finish_prefix(self, build: ChildInfo, exitcode: int) -> int:
         """Called after a build has exited to clean up or defer cleanup of garbage directories.
