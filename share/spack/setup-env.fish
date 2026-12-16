@@ -699,11 +699,14 @@ end
 
 
 #
-# Find root directory and add bin to path.
+# Find root directory and add bin to path. The spack script of a source checkout
+# is in bin; the one of a Spack installed with pip is put in PATH by its installer.
 #
 set -l sp_share_dir (realpath (dirname $sp_source_file))
 set -l sp_prefix (realpath (dirname (dirname $sp_share_dir)))
-spack_pathadd PATH "$sp_prefix/bin"
+if test -x "$sp_prefix/bin/spack"
+    spack_pathadd PATH "$sp_prefix/bin"
+end
 set -xg SPACK_ROOT $sp_prefix
 
 

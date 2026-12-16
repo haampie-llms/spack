@@ -69,8 +69,11 @@ foreach cmd ("$SPACK_PYTHON" python3 python python2)
     endif
 end
 
-# Set variables needed by this script
-_spack_pathadd PATH "$SPACK_ROOT/bin"
+# Set variables needed by this script. The spack script of a source checkout is
+# in bin; the one of a Spack installed with pip is put in PATH by its installer.
+if (-x "$SPACK_ROOT/bin/spack") then
+    _spack_pathadd PATH "$SPACK_ROOT/bin"
+endif
 eval `spack --print-shell-vars csh`
 
 # Set up module search paths in the user environment

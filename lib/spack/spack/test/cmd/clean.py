@@ -108,7 +108,7 @@ def test_remove_python_cache(tmp_path: pathlib.Path, monkeypatch):
     # to ensure the paths used by the command for this test reflect the
     # temporary directory locations and not those from spack.paths when
     # the clean command's module was imported.
-    monkeypatch.setattr(spack.cmd.clean, "lib_path", source_dir)
+    monkeypatch.setattr(spack.cmd.clean, "module_path", source_dir)
     monkeypatch.setattr(spack.cmd.clean, "var_path", var_dir)
 
     spack.cmd.clean.remove_python_cache()
@@ -131,7 +131,7 @@ def test_remove_python_cache_skips_symlinked_pycache(tmp_path: pathlib.Path, mon
     real_cache = tmp_path / "var" / "spack" / "stuff" / "__pycache__"
     real_cache.mkdir(parents=True)
 
-    monkeypatch.setattr(spack.cmd.clean, "lib_path", str(tmp_path / "lib"))
+    monkeypatch.setattr(spack.cmd.clean, "module_path", str(tmp_path / "lib"))
     monkeypatch.setattr(spack.cmd.clean, "var_path", str(tmp_path / "var"))
 
     spack.cmd.clean.remove_python_cache()

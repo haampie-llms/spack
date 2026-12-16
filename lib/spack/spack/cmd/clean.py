@@ -13,7 +13,7 @@ import spack.stage
 import spack.store
 import spack.util.filesystem
 from spack.cmd.common import arguments
-from spack.paths import lib_path, var_path
+from spack.paths import module_path, var_path
 from spack.util import tty
 
 description = "remove temporary build files and/or downloaded archives"
@@ -73,7 +73,7 @@ def _skip_races(func, path, exc_info):
 
 
 def remove_python_cache():
-    for directory in [lib_path, var_path]:
+    for directory in [module_path, var_path]:
         for root, dirs, files in os.walk(directory):
             for f in files:
                 if f.endswith((".pyc", ".pyo")):

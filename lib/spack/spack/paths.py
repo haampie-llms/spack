@@ -19,8 +19,19 @@ from pathlib import PurePath
 import spack.util.filesystem
 from spack.util import hash
 
-#: This file lives in $prefix/lib/spack/spack/__file__
-prefix = str(PurePath(spack.util.filesystem.ancestor(__file__, 4)))
+#: Directory of the ``spack`` Python package
+module_path = os.path.dirname(os.path.abspath(__file__))
+
+#: Directory the ``spack`` Python package is imported from
+lib_path = os.path.dirname(module_path)
+
+#: The Spack prefix. In a source checkout this file lives in $prefix/lib/spack/spack/__file__.
+#: A wheel has ``etc/spack``, ``share/spack`` and ``bin`` inside the ``spack`` package instead,
+#: which makes the package itself the prefix.
+if os.path.isdir(os.path.join(module_path, "etc", "spack")):
+    prefix = module_path
+else:
+    prefix = str(PurePath(spack.util.filesystem.ancestor(__file__, 4)))
 
 #: synonym for prefix
 spack_root = prefix
@@ -35,8 +46,6 @@ spack_script = os.path.join(bin_path, "spack")
 sbang_script = os.path.join(bin_path, "sbang")
 
 # spack directory hierarchy
-lib_path = os.path.join(prefix, "lib", "spack")
-module_path = os.path.join(lib_path, "spack")
 vendor_path = os.path.join(module_path, "vendor")
 command_path = os.path.join(module_path, "cmd")
 platform_path = os.path.join(module_path, "platforms")
