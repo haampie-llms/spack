@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 """Tests for the installer.core module: the PackageInstaller event loop."""
 
+import multiprocessing
 import os
 import selectors
 import signal
@@ -15,6 +16,7 @@ import spack.error
 import spack.spec
 from spack.config import Configuration
 from spack.installer.base import STOP_SIGNALS, ExitCode
+from spack.installer.build import start_job
 from spack.installer.core import PackageInstaller, SignalEvents, read_connection, write_connection
 from spack.installer.ui import ChangeJobs, SetEcho
 from spack.store import Store
@@ -801,3 +803,30 @@ def test_recorded_specs(root_script, expected_error, temporary_store, mock_packa
     expected = [dep.dag_hash()] if expected_error else [dep.dag_hash(), root.dag_hash()]
     assert [s.dag_hash() for s in installer.recorded_specs] == expected
     assert [s.dag_hash() for s in (dep, root) if _record(temporary_store, s)] == expected
+
+
+@pytest.fixture
+def fork_start_method():
+    """Start jobs with fork, so that they inherit the signal handlers of the event loop."""
+    old = multiprocessing.get_start_method(allow_none=True)
+    multiprocessing.set_start_method("fork", force=True)
+    yield
+    multiprocessing.set_start_method(old, force=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot fork")
+@pytest.mark.disable_clean_stage_check  # failed builds keep their log file in the stage root
+def test_terminate_forked_job_at_launch(temporary_store, mock_packages, fork_start_method):
+    """A forked job that is terminated right after its launch stops, and the signal is not taken
+    for one to the installer."""
+    spec = _make_concrete("trivial-install-test-package")
+
+    def launch(request, jobserver):
+        child = start_job(request, jobserver)
+        child.proc.terminate()
+        return child
+
+    with pytest.raises(spack.error.InstallError, match="failed to install"):
+        _install(launch, spec, fake=True)
+
+    assert _record(temporary_store, spec) is None
